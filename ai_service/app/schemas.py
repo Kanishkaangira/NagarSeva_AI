@@ -12,8 +12,6 @@ class DepartmentOption(BaseModel):
 
 
 class RoutingModelOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
     category: str = Field(min_length=1, max_length=80)
     department_code: str = Field(min_length=1, max_length=40)
     confidence: float = Field(ge=0, le=1)
@@ -45,11 +43,13 @@ class GovtReportForRouting(BaseModel):
     district_id: int | None = None
     latitude: float | None = None
     longitude: float | None = None
+    location: str | None = None
     status: str | None = None
     reporter_count: int = 0
     severity_score: int | None = None
     severity_level: str | None = None
     severity_confidence: float | None = None
+    priority_breakdown: dict[str, Any] | None = None
     priority_score_state: int | None = None
     priority_score_district: int | None = None
     priority_confidence_state: float | None = None
@@ -70,27 +70,34 @@ class DuplicateCandidate(BaseModel):
 
 
 class DuplicateModelOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
     same_issue: bool
     candidate_report_id: str | None = None
     confidence: float = Field(ge=0, le=1)
     reason: str = Field(min_length=1, max_length=500)
 
 
-class SeverityModelOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    severity_score: int = Field(ge=1, le=100)
-    confidence: float = Field(ge=0, le=1)
+class SeverityEvidence(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
     mismatch: bool
     image_quality: str = Field(pattern="^(ok|blurry|dark|irrelevant|unavailable)$")
 
 
+class SeverityModelOutput(SeverityEvidence):
+    severity_score: int = Field(ge=1, le=100)
+    confidence: float = Field(ge=0, le=1)
+
+
+class LocationModelOutput(BaseModel):
+    location_text: str = Field(max_length=250)
+    latitude: str = Field(max_length=40)
+    longitude: str = Field(max_length=40)
+    confidence: float = Field(ge=0, le=1)
+
+
 class LocationAssessment(BaseModel):
     latitude: float | None = None
     longitude: float | None = None
+    location: str | None = Field(default=None, max_length=250)
     exif_present: bool = False
     mismatch: bool = False
     mismatch_meters: float | None = None
@@ -111,9 +118,12 @@ class PriorityAssessment(BaseModel):
     district_score: int = Field(ge=0, le=100)
     state_confidence: float = Field(ge=0, le=1)
     district_confidence: float = Field(ge=0, le=1)
+    state_explanation: str
+    district_explanation: str
     state_factors: list[PriorityFactor]
     district_rank: int
     district_count: int
+    severity_evidence: SeverityEvidence | None = None
 
 
 class RoutingResponse(BaseModel):

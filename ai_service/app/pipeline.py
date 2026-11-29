@@ -10,7 +10,7 @@ from app.agents.duplicate import DuplicateAgent
 from app.agents.location import LocationAgent
 from app.agents.priority import PriorityAgent
 from app.agents.routing import RoutingAgent
-from app.agents.severity import SeverityAgent
+from app.agents.severity import SeverityAgent, SeverityAgentResult
 from app.config import Settings
 from app.db import SupabaseRepository
 from app.schemas import (
@@ -21,6 +21,7 @@ from app.schemas import (
     PriorityAssessment,
     ReportForRouting,
     RoutingResponse,
+    SeverityEvidence,
     SeverityModelOutput,
 )
 
@@ -64,6 +65,16 @@ class ReportPipeline:
             return self._process_linked_report(report)
 
         govt_report = self._wait_for_govt_report(report.id)
+        if report.issue_id is None:
+            self._repository.set_missing_issue_id(report.id)
+            report = self._repository.get_report(report.id) or report
+            if report.issue_id is None:
+                raise RuntimeError(
+                    f"Could not establish canonical issue link for {report.id}"
+                )
+            if report.issue_id != report.id:
+                return self._process_linked_report(report)
+
         failed = False
         results: dict[str, dict[str, object]] = {}
         _, results["routing"], had_error = self._run_stage(
@@ -97,20 +108,32 @@ class ReportPipeline:
             location.latitude,
             location.longitude,
         )
+        if location.location:
+            self._repository.update_missing_location_text(
+                report.id,
+                location.location,
+            )
 
         report = self._repository.get_report(report.id) or report
         govt_report = self._repository.get_govt_report(report.id) or govt_report
-        duplicate, results["duplicate"], had_error = self._run_stage(
-            "duplicate",
-            lambda: self._duplicate_agent.process(
-                report=report,
-                department_id=govt_report.department_id,
-                latitude=location.latitude,
-                longitude=location.longitude,
-            ),
-            self._duplicate_result,
-        )
-        failed = failed or had_error
+        if govt_report.department_id is None:
+            duplicate = None
+            results["duplicate"] = {"status": "skipped_missing_department"}
+        elif location.latitude is None or location.longitude is None:
+            duplicate = None
+            results["duplicate"] = {"status": "skipped_missing_location"}
+        else:
+            duplicate, results["duplicate"], had_error = self._run_stage(
+                "duplicate",
+                lambda: self._duplicate_agent.process(
+                    report=report,
+                    department_id=govt_report.department_id,
+                    latitude=location.latitude,
+                    longitude=location.longitude,
+                ),
+                self._duplicate_result,
+            )
+            failed = failed or had_error
 
         if self._was_linked(duplicate):
             results["severity"] = {"status": "skipped_duplicate"}
@@ -122,11 +145,12 @@ class ReportPipeline:
         else:
             report = self._repository.get_report(report.id) or report
             govt_report = self._repository.get_govt_report(report.id) or govt_report
-            _, results["severity"], had_error = self._run_stage(
+            severity_result, results["severity"], had_error = self._run_stage(
                 "severity",
                 lambda: self._severity_agent.process(
                     report=report,
-                    existing_score=govt_report.severity_score,
+                    existing_confidence=govt_report.severity_confidence,
+                    existing_evidence=self._stored_severity_evidence(govt_report),
                     category=report.issue_type,
                     image_data=image_data,
                 ),
@@ -137,6 +161,11 @@ class ReportPipeline:
                 report,
                 location.confidence,
                 results,
+                (
+                    severity_result.assessment
+                    if severity_result is not None
+                    else None
+                ),
             )
             failed = failed or priority_failed
 
@@ -182,6 +211,7 @@ class ReportPipeline:
         report: ReportForRouting,
         location_confidence: float | None,
         results: dict[str, dict[str, object]],
+        severity_result: SeverityModelOutput | None = None,
     ) -> bool:
         govt_report = self._repository.get_govt_report(report.id)
         if govt_report is None:
@@ -193,6 +223,11 @@ class ReportPipeline:
                 report=report,
                 govt_report=govt_report,
                 location_confidence=location_confidence,
+                severity_evidence=(
+                    SeverityEvidence.model_validate(severity_result)
+                    if severity_result is not None
+                    else None
+                ),
             ),
             self._priority_result,
         )
@@ -275,17 +310,33 @@ class ReportPipeline:
 
     @staticmethod
     def _severity_result(
-        result: SeverityModelOutput | None,
+        result: SeverityAgentResult | None,
     ) -> dict[str, object]:
         if result is None:
-            return {"status": "skipped_existing_score"}
+            return {"status": "skipped_existing_ai_assessment"}
+        assessment = result.assessment
         return {
-            "status": "completed",
-            "severity_score": result.severity_score,
-            "confidence": result.confidence,
-            "mismatch": result.mismatch,
-            "image_quality": result.image_quality,
+            "status": "completed" if result.score_saved else "evidence_refreshed",
+            **(
+                {
+                    "severity_score": assessment.severity_score,
+                    "confidence": assessment.confidence,
+                }
+                if result.score_saved
+                else {}
+            ),
+            "mismatch": assessment.mismatch,
+            "image_quality": assessment.image_quality,
         }
+
+    @staticmethod
+    def _stored_severity_evidence(
+        govt_report: GovtReportForRouting,
+    ) -> SeverityEvidence | None:
+        if govt_report.priority_breakdown is None:
+            return None
+        evidence = govt_report.priority_breakdown.get("severity_evidence")
+        return SeverityEvidence.model_validate(evidence) if evidence is not None else None
 
     @staticmethod
     def _priority_result(

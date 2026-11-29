@@ -95,8 +95,8 @@ class SupabaseRepository:
             .select(
                 "report_id, department_id, department_confidence, "
                 "department_model_version, district_id, latitude, longitude, "
-                "status, reporter_count, severity_score, severity_level, "
-                "severity_confidence, priority_score_state, "
+                "location, status, reporter_count, severity_score, severity_level, "
+                "severity_confidence, priority_breakdown, priority_score_state, "
                 "priority_score_district, priority_confidence_state, "
                 "priority_confidence_district, priority_model_version_state, "
                 "priority_model_version_district, priority_calculated_at"
@@ -123,6 +123,17 @@ class SupabaseRepository:
             .is_("district_id", "null")
             .execute()
         )
+
+    def set_missing_issue_id(self, report_id: str) -> bool:
+        response = (
+            self._client.table("UserReport")
+            .update({"issue_id": report_id})
+            .eq("id", report_id)
+            .is_("issue_id", "null")
+            .select("id")
+            .execute()
+        )
+        return bool(response.data)
 
     def get_department_options(self) -> list[DepartmentOption]:
         response = (
@@ -224,6 +235,34 @@ class SupabaseRepository:
             updated = updated or bool(response.data)
         return updated
 
+    def update_missing_location_text(
+        self,
+        report_id: str,
+        location: str,
+    ) -> bool:
+        value = location.strip()[:250]
+        if not value:
+            return False
+        updated = (
+            self._client.table("GovtReport")
+            .update({"location": value})
+            .eq("report_id", report_id)
+            .is_("location", "null")
+            .select("report_id")
+            .execute()
+        )
+        if updated.data:
+            return True
+        updated = (
+            self._client.table("GovtReport")
+            .update({"location": value})
+            .eq("report_id", report_id)
+            .eq("location", "")
+            .select("report_id")
+            .execute()
+        )
+        return bool(updated.data)
+
     def get_duplicate_candidates(
         self,
         report: ReportForRouting,
@@ -293,7 +332,30 @@ class SupabaseRepository:
         severity_score: int,
         severity_level: str,
         confidence: float,
+        reason: str,
+        mismatch: bool,
+        image_quality: str,
     ) -> bool:
+        existing = (
+            self._client.table("GovtReport")
+            .select("priority_breakdown")
+            .eq("report_id", report_id)
+            .execute()
+        )
+        if not existing.data:
+            return False
+        breakdown = existing.data[0].get("priority_breakdown")
+        if breakdown is None:
+            breakdown = {}
+        elif not isinstance(breakdown, dict):
+            raise ValueError("Stored priority breakdown must be a JSON object")
+        else:
+            breakdown = dict(breakdown)
+        breakdown["severity_evidence"] = {
+            "reason": reason,
+            "mismatch": mismatch,
+            "image_quality": image_quality,
+        }
         response = (
             self._client.table("GovtReport")
             .update(
@@ -301,10 +363,11 @@ class SupabaseRepository:
                     "severity_score": severity_score,
                     "severity_level": severity_level,
                     "severity_confidence": confidence,
+                    "priority_breakdown": breakdown,
                 }
             )
             .eq("report_id", report_id)
-            .is_("severity_score", "null")
+            .is_("severity_confidence", "null")
             .select("report_id")
             .execute()
         )
@@ -323,8 +386,8 @@ class SupabaseRepository:
                 .select(
                     "report_id, department_id, department_confidence, "
                     "department_model_version, district_id, latitude, longitude, "
-                    "status, reporter_count, severity_score, severity_level, "
-                    "severity_confidence, priority_score_state, "
+                    "location, status, reporter_count, severity_score, severity_level, "
+                    "severity_confidence, priority_breakdown, priority_score_state, "
                     "priority_score_district, priority_confidence_state, "
                     "priority_confidence_district, priority_model_version_state, "
                     "priority_model_version_district, priority_calculated_at"
@@ -387,8 +450,18 @@ class SupabaseRepository:
         model_version: str,
     ) -> bool:
         breakdown = {
+            **(
+                {
+                    "severity_evidence": assessment.severity_evidence.model_dump(
+                        mode="json"
+                    )
+                }
+                if assessment.severity_evidence is not None
+                else {}
+            ),
             "state": {
                 "score": assessment.state_score,
+                "explanation": assessment.state_explanation,
                 "factors": [
                     factor.model_dump(mode="json")
                     for factor in assessment.state_factors
@@ -398,11 +471,7 @@ class SupabaseRepository:
                 "score": assessment.district_score,
                 "rank": assessment.district_rank,
                 "count": assessment.district_count,
-                "explanation": (
-                    f"Ranked #{assessment.district_rank} of "
-                    f"{assessment.district_count} open complaints with "
-                    "severity assessments in this department and district."
-                ),
+                "explanation": assessment.district_explanation,
             },
         }
         response = (
