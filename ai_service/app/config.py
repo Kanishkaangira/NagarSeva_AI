@@ -31,12 +31,20 @@ class Settings(BaseSettings):
             "GEMINI_ROUTING_API_KEY3",
         ),
     )
-    gemini_routing_model: str = "gemini-2.5-flash"
-    gemini_duplicate_model: str = "gemini-2.5-flash"
-    gemini_severity_model: str = "gemini-2.5-flash"
+    gemini_location_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "GEMINI_LOCATION_API_KEY",
+            "GEMINI_ROUTING_API_KEY4",
+        ),
+    )
+    gemini_routing_model: str = "gemini-3.8-flash"
+    gemini_duplicate_model: str = "gemini-3.8-flash"
+    gemini_severity_model: str = "gemini-3.8-flash"
+    gemini_location_model: str = "gemini-3.8-flash"
     routing_model_version: str = "router-v1.0"
     duplicate_model_version: str = "duplicate-v1.0"
-    severity_model_version: str = "severity-v1.0"
+    severity_model_version: str = "severity-v2.0"
     priority_model_version: str = "priority-v1.0"
     routing_low_confidence_threshold: float = Field(default=0.70, ge=0, le=1)
     duplicate_threshold: float = Field(default=0.90, ge=0, le=1)

@@ -1,6 +1,13 @@
+from dataclasses import dataclass
 from typing import Protocol
 
-from app.schemas import ReportForRouting, SeverityModelOutput
+from app.schemas import ReportForRouting, SeverityEvidence, SeverityModelOutput
+
+
+@dataclass(frozen=True)
+class SeverityAgentResult:
+    assessment: SeverityModelOutput
+    score_saved: bool
 
 
 class SeverityRepository(Protocol):
@@ -10,6 +17,9 @@ class SeverityRepository(Protocol):
         severity_score: int,
         severity_level: str,
         confidence: float,
+        reason: str,
+        mismatch: bool,
+        image_quality: str,
     ) -> bool: ...
 
 
@@ -48,13 +58,16 @@ class SeverityAgent:
     def process(
         self,
         report: ReportForRouting,
-        existing_score: int | None,
+        existing_confidence: float | None,
         category: str | None,
         image_data: list[bytes],
-    ) -> SeverityModelOutput | None:
-        if existing_score is not None:
+        existing_evidence: SeverityEvidence | None = None,
+    ) -> SeverityAgentResult | None:
+        if existing_confidence is not None and existing_evidence is not None:
             return None
         decision = self._model.assess(report, category, image_data)
+        if existing_confidence is not None:
+            return SeverityAgentResult(assessment=decision, score_saved=False)
         confidence = decision.confidence
         if not image_data:
             confidence = min(confidence, 0.5)
@@ -63,7 +76,10 @@ class SeverityAgent:
             severity_score=decision.severity_score,
             severity_level=severity_level_for_score(decision.severity_score),
             confidence=confidence,
+            reason=decision.reason,
+            mismatch=decision.mismatch,
+            image_quality=decision.image_quality,
         )
         if not saved:
             raise RuntimeError("Could not save severity result")
-        return decision
+        return SeverityAgentResult(assessment=decision, score_saved=True)

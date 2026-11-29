@@ -7,6 +7,7 @@ from app.schemas import (
     PriorityAssessment,
     PriorityFactor,
     ReportForRouting,
+    SeverityEvidence,
 )
 
 
@@ -51,6 +52,7 @@ class PriorityAgent:
         report: ReportForRouting,
         govt_report: GovtReportForRouting,
         location_confidence: float | None,
+        severity_evidence: SeverityEvidence | None = None,
     ) -> PriorityAssessment | None:
         if govt_report.department_id is None or govt_report.district_id is None:
             return None
@@ -93,22 +95,42 @@ class PriorityAgent:
                 population_govt,
                 details=True,
             )
+            rounded_state_score = round(state_score)
             confidence = self._priority_confidence(
                 population_report,
                 population_govt,
                 report.id,
                 location_confidence,
             )
+            report_evidence = (
+                severity_evidence
+                if population_report.id == report.id and severity_evidence is not None
+                else self._stored_severity_evidence(population_govt)
+            )
+            location = self._report_location(population_report, population_govt)
             assessment = PriorityAssessment(
-                state_score=round(state_score),
+                state_score=rounded_state_score,
                 district_score=district_score,
                 state_confidence=confidence,
                 district_confidence=(
                     confidence if count >= 5 else confidence * 0.7
                 ),
+                state_explanation=self._state_explanation(
+                    population_report,
+                    population_govt,
+                    report_evidence,
+                    location,
+                ),
+                district_explanation=self._district_explanation(
+                    population_report,
+                    population_govt,
+                    report_evidence,
+                    location,
+                ),
                 state_factors=factors,
                 district_rank=rank,
                 district_count=count,
+                severity_evidence=report_evidence,
             )
             if not self._repository.save_priority(
                 report_id=population_report.id,
@@ -160,16 +182,40 @@ class PriorityAgent:
             1.0,
         )
         issue_risk = self._issue_risk(report.issue_type)
-        reopened = float(
-            (govt_report.status or "").casefold() in {"reopened", "re-opened"}
-            or (report.status or "").casefold() in {"reopened", "re-opened"}
-        )
+        reopened = float(self._is_reopened(report, govt_report))
         values = {
             "severity": severity,
             "age": age_factor * 100,
             "reporters": reporter_factor * 100,
             "issue_risk": issue_risk * 100,
             "reopened": reopened * 100,
+        }
+        age_description = (
+            self._age_description(age_days)
+            if report.created_at is not None
+            else "unknown"
+        )
+        reporter_count = max(govt_report.reporter_count, 0)
+        explanations = {
+            "severity": f"Severity was assessed at {severity:.0f}/100.",
+            "age": (
+                f"The report has been open for {age_description}; "
+                f"its age factor is {values['age']:.1f}/100."
+            ),
+            "reporters": (
+                f"{reporter_count} distinct reporter"
+                f"{'s' if reporter_count != 1 else ''} give it a "
+                f"reporter-volume factor of {values['reporters']:.1f}/100."
+            ),
+            "issue_risk": (
+                f"The issue type has a risk factor of "
+                f"{values['issue_risk']:.0f}/100."
+            ),
+            "reopened": (
+                "The report has been reopened."
+                if reopened
+                else "The report has not been reopened."
+            ),
         }
         factors = [
             PriorityFactor(
@@ -178,7 +224,8 @@ class PriorityAgent:
                 weight=weight,
                 points=values[name] * weight,
                 explanation=(
-                    f"{name.replace('_', ' ').capitalize()} contributes "
+                    f"{explanations[name]} After applying its "
+                    f"{weight:.0%} weight, it contributes "
                     f"{values[name] * weight:.1f} points."
                 ),
             )
@@ -186,6 +233,165 @@ class PriorityAgent:
         ]
         score = sum(factor.points for factor in factors)
         return (score, factors) if details else score
+
+    def _state_explanation(
+        self,
+        report: ReportForRouting,
+        govt_report: GovtReportForRouting,
+        severity_evidence: SeverityEvidence | None,
+        location: str | None,
+    ) -> str:
+        return " ".join(
+            self._report_context(
+                report,
+                govt_report,
+                severity_evidence,
+                location,
+            )
+        )
+
+    def _district_explanation(
+        self,
+        report: ReportForRouting,
+        govt_report: GovtReportForRouting,
+        severity_evidence: SeverityEvidence | None,
+        location: str | None,
+    ) -> str:
+        return " ".join(
+            self._report_context(
+                report,
+                govt_report,
+                severity_evidence,
+                location,
+            )
+        )
+
+    def _report_context(
+        self,
+        report: ReportForRouting,
+        govt_report: GovtReportForRouting,
+        severity_evidence: SeverityEvidence | None,
+        location: str | None,
+    ) -> list[str]:
+        severity = (govt_report.severity_level or "").strip()
+        issue = report.issue_type.strip().lower()
+        subject = f"The {issue} report"
+        if location:
+            subject += f" in {location}"
+        if severity:
+            context = [f"{subject} has been assessed as {severity}."]
+        else:
+            context = [f"{subject} has a severity assessment on file."]
+        context.append(self._severity_evidence_summary(severity_evidence))
+        reporter_count = max(govt_report.reporter_count, 0)
+        if reporter_count > 1:
+            context.append("Several residents have reported the same issue.")
+        elif reporter_count == 1:
+            context.append("No repeat reports are linked to this issue yet.")
+        risk = self._issue_risk(report.issue_type)
+        if risk >= 1:
+            context.append(
+                f"The reported {issue} could pose a serious safety risk."
+            )
+        elif risk >= 0.7:
+            context.append(
+                f"The reported {issue} may create a safety hazard for people using the area."
+            )
+        age_context = self._age_overview(report.created_at)
+        if age_context:
+            context.append(age_context)
+        if self._is_reopened(report, govt_report):
+            context.append(
+                "It has been reopened, indicating that further follow-up may be needed."
+            )
+        rationale = []
+        if severity:
+            rationale.append(f"its {severity} assessment")
+        if reporter_count > 1:
+            rationale.append("reports from several residents")
+        if risk >= 0.7:
+            rationale.append("the potential safety impact")
+        if self._is_reopened(report, govt_report):
+            rationale.append("the need for follow-up")
+        if rationale:
+            context.append(
+                "Together, "
+                + ", ".join(rationale)
+                + " make this a case for prompt review."
+            )
+        return context
+
+    @staticmethod
+    def _severity_evidence_summary(
+        evidence: SeverityEvidence | None,
+    ) -> str:
+        if evidence is None:
+            return (
+                "No photo-based description of the damage is saved, so the "
+                "exact condition still needs to be verified."
+            )
+        if evidence.mismatch:
+            return (
+                "The photo and written complaint appear inconsistent; verify "
+                f"them before relying on this assessment. {evidence.reason}"
+            )
+        if evidence.image_quality == "ok":
+            return f"The photo and complaint indicate: {evidence.reason}"
+        if evidence.image_quality == "unavailable":
+            return (
+                "No usable photo was available, so the written complaint is "
+                f"the main evidence: {evidence.reason}"
+            )
+        return (
+            f"The photo quality is {evidence.image_quality}; the written "
+            f"complaint provides the main evidence: {evidence.reason}"
+        )
+
+    def _age_overview(self, created_at: datetime | None) -> str | None:
+        if created_at is None:
+            return None
+        age_days = self._age_days(created_at)
+        if age_days < 1:
+            return "It was reported less than a day ago."
+        days = round(age_days)
+        return f"It has been open for {days} day{'s' if days != 1 else ''}."
+
+    @staticmethod
+    def _age_description(age_days: float) -> str:
+        if age_days < 1:
+            return "less than one day"
+        days = round(age_days)
+        return f"{days} day" if days == 1 else f"{days} days"
+
+    @staticmethod
+    def _stored_severity_evidence(
+        govt_report: GovtReportForRouting,
+    ) -> SeverityEvidence | None:
+        breakdown = govt_report.priority_breakdown
+        if breakdown is None:
+            return None
+        evidence = breakdown.get("severity_evidence")
+        return SeverityEvidence.model_validate(evidence) if evidence is not None else None
+
+    @staticmethod
+    def _report_location(
+        report: ReportForRouting,
+        govt_report: GovtReportForRouting,
+    ) -> str | None:
+        location = (govt_report.location or report.location_address or "").strip()
+        if not location or location.casefold().startswith("gps coordinates:"):
+            return None
+        return location
+
+    @staticmethod
+    def _is_reopened(
+        report: ReportForRouting,
+        govt_report: GovtReportForRouting,
+    ) -> bool:
+        return (
+            (govt_report.status or "").casefold() in {"reopened", "re-opened"}
+            or (report.status or "").casefold() in {"reopened", "re-opened"}
+        )
 
     def _age_days(self, created_at: datetime | None) -> float:
         if created_at is None:

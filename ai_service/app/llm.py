@@ -14,6 +14,7 @@ from app.schemas import (
     DepartmentOption,
     DuplicateCandidate,
     DuplicateModelOutput,
+    LocationModelOutput,
     ReportForRouting,
     RoutingModelOutput,
     SeverityModelOutput,
@@ -34,15 +35,29 @@ class RoutingModel(Protocol):
     ) -> RoutingModelOutput: ...
 
 
+class LocationModel(Protocol):
+    def extract(
+        self,
+        report: ReportForRouting,
+        image_data: list[bytes],
+    ) -> LocationModelOutput: ...
+
+
 def _structured_response(
     client: genai.Client,
     model_name: str,
     prompt: str,
     output_schema: type[RoutingModelOutput]
     | type[DuplicateModelOutput]
-    | type[SeverityModelOutput],
+    | type[SeverityModelOutput]
+    | type[LocationModelOutput],
     image_data: list[bytes] | None = None,
-) -> RoutingModelOutput | DuplicateModelOutput | SeverityModelOutput:
+) -> (
+    RoutingModelOutput
+    | DuplicateModelOutput
+    | SeverityModelOutput
+    | LocationModelOutput
+):
     contents: list[str | types.Part] = [prompt]
     for data in image_data or []:
         contents.append(types.Part.from_bytes(data=data, mime_type="image/jpeg"))
@@ -150,6 +165,50 @@ class GeminiRoutingModel:
         return result
 
 
+class GeminiLocationModel:
+    def __init__(self, api_key: str, model_name: str) -> None:
+        self._client = genai.Client(api_key=api_key)
+        self._model_name = model_name
+
+    def extract(
+        self,
+        report: ReportForRouting,
+        image_data: list[bytes],
+    ) -> LocationModelOutput:
+        prepared_images = [
+            prepared
+            for image in image_data
+            if (prepared := _prepare_image(image)) is not None
+        ]
+        if not prepared_images:
+            return LocationModelOutput(
+                location_text="",
+                latitude="",
+                longitude="",
+                confidence=0,
+            )
+        prompt = _prompt_template("location-v1.txt").format(
+            complaint=json.dumps(
+                {
+                    "issue_type": _redact_contact_details(report.issue_type),
+                    "description": _redact_contact_details(report.description),
+                    "district_id": report.district_id,
+                },
+                ensure_ascii=False,
+            )
+        )
+        result = _structured_response(
+            self._client,
+            self._model_name,
+            prompt,
+            LocationModelOutput,
+            prepared_images,
+        )
+        if not isinstance(result, LocationModelOutput):
+            raise TypeError("Gemini returned the wrong location response type")
+        return result
+
+
 class GeminiDuplicateModel:
     def __init__(self, api_key: str, model_name: str) -> None:
         self._client = genai.Client(api_key=api_key)
@@ -209,7 +268,7 @@ class GeminiSeverityModel:
             for image in image_data
             if (prepared := _prepare_image(image)) is not None
         ]
-        prompt = _prompt_template("severity-v1.txt").format(
+        prompt = _prompt_template("severity-v2.txt").format(
             complaint=json.dumps(
                 {
                     "issue_type": _redact_contact_details(report.issue_type),

@@ -11,6 +11,7 @@ from app.config import Settings, get_settings
 from app.db import get_repository
 from app.llm import (
     GeminiDuplicateModel,
+    GeminiLocationModel,
     GeminiRoutingModel,
     GeminiSeverityModel,
 )
@@ -34,6 +35,11 @@ def get_pipeline() -> tuple[ReportPipeline, Settings]:
     severity_model_key = (
         settings.gemini_severity_api_key.get_secret_value()
         if settings.gemini_severity_api_key
+        else settings.gemini_routing_api_key.get_secret_value()
+    )
+    location_model_key = (
+        settings.gemini_location_api_key.get_secret_value()
+        if settings.gemini_location_api_key
         else settings.gemini_routing_api_key.get_secret_value()
     )
     routing_agent = RoutingAgent(
@@ -79,7 +85,11 @@ def get_pipeline() -> tuple[ReportPipeline, Settings]:
             repository=repository,
             settings=settings,
             location_agent=LocationAgent(
-                mismatch_threshold_meters=settings.location_mismatch_meters
+                mismatch_threshold_meters=settings.location_mismatch_meters,
+                model=GeminiLocationModel(
+                    api_key=location_model_key,
+                    model_name=settings.gemini_location_model,
+                ),
             ),
             routing_agent=routing_agent,
             duplicate_agent=duplicate_agent,
